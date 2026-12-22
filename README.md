@@ -60,7 +60,7 @@ Run notebooks in numerical order, using the output of each stage as input to the
 
 Notebook 02 prepares stratified 80:20 training/test splits. Notebook 03 runs Boruta on training data and fixes the resulting feature ranking before randomized search. The search tunes the number of top-ranked features alongside model hyperparameters; scaling is included within the fitted pipeline.
 
-Configured model families are elastic-net logistic regression, histogram-based gradient boosting, and XGBoost. Average precision is the default cross-validation search objective. The workflow also evaluates soft voting from configured constituent models.
+Configured model families are elastic-net logistic regression, histogram-based gradient boosting, and XGBoost. Average precision is the default cross-validation search objective. The workflow also evaluates soft voting from component models.
 
 Boruta rankings are computed before search rather than independently within each search fold. Thus, cross-validation scores reflect the supplied training-derived ranking; the held-out test data remain separate from feature ranking and hyperparameter fitting.
 
@@ -70,13 +70,13 @@ Notebook 03 uses a decision threshold of 0.5 for initial threshold-dependent met
 
 The default selection rule maximizes precision subject to out-of-fold recall of at least 0.80. The helper implementation also supports maximum-F2 selection and uses it as a fallback if the recall constraint has no eligible candidate. Soft voting receives its own threshold based on ensemble out-of-fold probabilities.
 
-Selected thresholds are frozen before held-out evaluation. Output tables include discrimination and threshold-dependent metrics, calibration data, and confidence intervals. Recall and precision intervals use the Wilson method; AUROC and AUPRC intervals use bootstrap resampling.
+Selected thresholds are frozen before held-out evaluation. Output tables include discrimination and threshold-dependent metrics, and confidence intervals. Recall and precision intervals use the Wilson method; AUROC and AUPRC intervals use bootstrap resampling.
 
 ### Model interpretation
 
 Notebook 05 reuses saved fitted pipelines without retraining. Model retention depends on the supplied performance-ranking workbook. If soft voting is ranked highest, the fitted XGBoost pipeline is interpreted instead; these explanations describe XGBoost, not the ensemble.
 
-The notebook calculates SHAP values on training features after applying fitted feature selection and preprocessing. Global feature importance is summarized by mean absolute SHAP value. The helper supports optional row sampling, while the notebook configuration determines whether all available training rows are used. SHAP contributions describe model behavior and do not establish causal effects.
+The notebook calculates SHAP values on training features after applying fitted feature selection and preprocessing. Global feature importance is summarized by mean absolute SHAP value. SHAP contributions describe model behavior and do not establish causal effects.
 
 ## Data and external inputs
 
@@ -124,11 +124,11 @@ The XGBoost configuration currently requests CUDA. Use a compatible GPU environm
 1. Review input/output path variables before execution. Existing paths use Windows conventions and refer to external dataset, dictionary, results, and manuscript directories.
 2. Make relative paths consistent with the kernel working directory. The paths written in the notebooks are generally relative to `notebooks/`; launching Jupyter from the repository root alone does not guarantee the kernel uses that directory.
 3. Run notebooks 01 and 02 to create processed datasets and serialized modeling inputs.
-4. Run notebook 03 to fit and save model pipelines. Start with a small outcome subset when checking a new environment.
-5. Run notebook 04 using the saved inputs and fitted-model outputs. Review existing per-PCC exports and subset settings before resuming a partial run.
+4. Run notebook 03 to fit and save model pipelines.
+5. Run notebook 04 using the saved inputs and fitted-model outputs.
 6. Supply the ranking and feature-definition workbooks, then run notebook 05 for SHAP interpretation.
 
-Outputs include CSV and Excel tables, PNG plots, and pickle dictionaries containing data or fitted objects. Output directories are controlled by notebook and helper configuration. Pickle files should be loaded only from trusted sources, and reusing fitted objects may require the original package versions and module import paths.
+Outputs include CSV and Excel tables, PNG plots, and pickle dictionaries containing data or fitted objects. Output directories are controlled by notebook and helper configuration.
 
 The repository does not currently include an automated end-to-end test suite or a synthetic demonstration dataset. Successful execution therefore depends on supplying the expected external inputs and checking paths, schemas, package versions, and hardware configuration.
 
