@@ -1,14 +1,22 @@
-"""Shared feature-selection, model-search, and evaluation helpers for PCC machine-learning workflow.
+"""Shared feature-selection, model-search, and evaluation helpers for the PCC workflow.
 
-Wworkflow: run_boruta -> run_randomized_search_for_models ->
-evaluate_saved_best_models_on_test -> add_identifiers_to_output_dfs ->
-export_pipeline_output.
+The main entry point, run_randomized_search_for_one_pcc_across_periods, combines
+multiple workflow steps for one PCC outcome across the requested periods.
+For each period, it calls run_randomized_search_for_one_pcc_period to run Boruta,
+search candidate models, optionally evaluate the best fitted pipelines and a
+soft-voting ensemble on the held-out test set, and add PCC/period identifiers
+to the output tables. It then combines tables across periods, adds the top
+random-search rows for review, and optionally exports a single Excel workbook.
+It returns fitted-model results and output tables by period, plus combined tables.
 
-Boruta rankings are computed before search and supplied to FixedTopKSelector.
-Search tunes the retained feature count and model parameters using stratified
-cross-validation, with average precision as the default scoring objective.
+Within each period, Boruta ranks training features once before model search.
+FixedTopKSelector uses this fixed ranking while RandomizedSearchCV jointly tunes
+the retained feature count and model parameters using stratified cross-validation,
+with average precision as the default scoring objective. Test evaluation is
+controlled by evaluate_test; soft voting is controlled by include_soft_voting.
 Decision-threshold tuning is implemented in ml_threshold_tuning_helpers.
 
+The lower-level helpers remain available for running individual steps separately.
 Sections cover general utilities, feature selection, model search, held-out
 test evaluation, and output preparation.
 """
@@ -71,6 +79,17 @@ def make_safe_filename_text(text):
     safe_text = safe_text.strip().rstrip('.')
     return safe_text
 
+
+def get_period_specific_pcc_name(pcc_name_or_base, period_name):
+    """
+    Convert either a base PCC name or a period-specific PCC name into the key used by a period train/test dict.
+
+    Example:
+    pcc_any -> pcc_any_period_31_to_90
+    pcc_any_period_31_to_90 -> pcc_any_period_91_to_180
+    """
+    base_pcc_name = pcc_name_or_base.split("_period_")[0]
+    return f"{base_pcc_name}_{period_name}"
 
 
 # Feature selection
@@ -380,6 +399,233 @@ def run_randomized_search_for_models(X_train, y_train,
     }
 
     return output
+
+
+
+def run_randomized_search_for_one_pcc_period(pcc_name,
+                          pcc_datasets,
+                          model_dict,
+                          param_distributions_dict,
+                          k_values,
+                          grid_n_jobs,
+                          period_name=None,
+                          output_excel=None,
+                          scoring="average_precision",
+                          cv_splits=3,
+                          random_state=42,
+                          threshold=0.5,
+                          verbose=3,
+                          n_iter=30,
+                          evaluate_test=True,
+                          include_soft_voting=True,
+                          soft_voting_model_names=None):
+    """
+    Run randomized model search and final held-out test evaluation for one PCC-period combination.
+
+    Boruta and RandomizedSearchCV use X_train/y_train only. The best fitted model
+    pipelines and optional soft-voting ensemble are then evaluated once on X_test/y_test.
+    """
+    # Step 1. Extract train/test data for this selected PCC outcome.
+    X_train = pcc_datasets["X_train"]
+    y_train = pcc_datasets["y_train"]
+    X_test = pcc_datasets["X_test"]
+    y_test = pcc_datasets["y_test"]
+
+    # Step 2. Run Boruta once on training data and save the feature ranking.
+    ranking_df = run_boruta(
+        X_train=X_train,
+        y_train=y_train,
+        random_state=random_state
+    )
+    print("Done Boruta feature selection.")
+
+    # Step 3. Calculate outcome rates for logging only.
+    train_positive_rate = float(pd.Series(y_train).mean())
+    test_positive_rate = float(pd.Series(y_test).mean())
+    print(
+        f"Randomized-search PCC: {pcc_name}\n"
+        f"Train positive rate: {train_positive_rate:.4%}. "
+        f"Test positive rate: {test_positive_rate:.4%}. "
+        f"Using K search values: {list(k_values)}. Random iterations per model: {n_iter}"
+    )
+
+    # Step 4. Run RandomizedSearchCV across all candidate models using training data only.
+    random_search_output = run_randomized_search_for_models(
+        X_train=X_train,
+        y_train=y_train,
+        model_dict=model_dict,
+        param_distributions_dict=param_distributions_dict,
+        ranking_df=ranking_df,
+        k_values=k_values,
+        scoring=scoring,
+        cv_splits=cv_splits,
+        random_state=random_state,
+        grid_n_jobs=grid_n_jobs,
+        verbose=verbose,
+        stage_name="randomized_search",
+        n_iter=n_iter
+    )
+
+    # Step 5. Sort and print the randomized-search model summary for review.
+    grid_summary_df = (
+        random_search_output["grid_summary"]
+        .sort_values("best_cv_score", ascending=False)
+        .reset_index(drop=True)
+    )
+
+    print("Randomized-search model summary:")
+    display(grid_summary_df)
+
+    # Step 6. Create output dataframes for optional export.
+    output_dfs = {
+        "boruta_ranking": ranking_df,
+        "grid_summary": grid_summary_df,
+        "cv_results_full": random_search_output["cv_results_full"],
+        "cv_by_k": random_search_output["cv_by_k"],
+        "computational_time": random_search_output["computational_time"],
+    }
+
+    # Step 7. Evaluate best fitted model pipelines and optional soft voting on the held-out test set.
+    if evaluate_test:
+        test_output_dfs = evaluate_saved_best_models_on_test(
+            model_results=random_search_output["all_results"],
+            X_test=X_test,
+            y_test=y_test,
+            threshold=threshold,
+            include_soft_voting=include_soft_voting,
+            soft_voting_model_names=soft_voting_model_names
+        )
+        output_dfs.update(test_output_dfs)
+
+        print("Held-out test metrics:")
+        display(test_output_dfs["test_metrics"].sort_values("average_precision_auprc", ascending=False))
+
+    # Step 8. Add PCC and period identifiers to every exported dataframe.
+    output_dfs = add_identifiers_to_output_dfs(
+        output_dfs=output_dfs,
+        pcc_name=pcc_name,
+        period_name=period_name
+    )
+
+    # Step 9. Export randomized-search and held-out test output when an output path is provided.
+    if output_excel is not None:
+        export_pipeline_output(
+            output_dfs=output_dfs,
+            output_excel=output_excel
+        )
+
+    return random_search_output["all_results"], output_dfs
+
+
+
+def get_top_random_search_rows(random_search_output_dfs_by_period, top_n=10):
+    """
+    Collect the top RandomizedSearchCV rows across periods for manual review.
+
+    Use this table to review promising model and parameter regions.
+    """
+    top_rows = []
+
+    for period_name, output_dfs in random_search_output_dfs_by_period.items():
+        cv_results_df = output_dfs["cv_results_full"].copy()
+        cv_results_df = cv_results_df.sort_values("mean_test_score", ascending=False).head(top_n)
+        cv_results_df.insert(0, "review_period_name", period_name)
+        top_rows.append(cv_results_df)
+
+    if len(top_rows) == 0:
+        return pd.DataFrame()
+
+    return pd.concat(top_rows, ignore_index=True)
+
+
+
+def run_randomized_search_for_one_pcc_across_periods(pcc_name_or_base,
+                                                  train_test_dict_all_periods,
+                                                  model_dict,
+                                                  param_distributions_dict,
+                                                  k_values,
+                                                  grid_n_jobs,
+                                                  output_excel=None,
+                                                  scoring="average_precision",
+                                                  cv_splits=3,
+                                                  random_state=42,
+                                                  threshold=0.5,
+                                                  verbose=3,
+                                                  n_iter=40,
+                                                  evaluate_test=True,
+                                                  include_soft_voting=True,
+                                                  soft_voting_model_names=None,
+                                                  periods_to_run=None,
+                                                  top_n_random_rows=10):
+    """
+    Run randomized model search for the same PCC across multiple periods.
+    """
+    # Step 1. Use all available periods unless a smaller period list is provided.
+    if periods_to_run is None:
+        periods_to_run = list(train_test_dict_all_periods.keys())
+
+    random_search_results_by_period = {}
+    random_search_output_dfs_by_period = {}
+
+    # Step 2. Run the same randomized model search for this PCC in each requested period.
+    for period_name in periods_to_run:
+        pcc_name = get_period_specific_pcc_name(
+            pcc_name_or_base=pcc_name_or_base,
+            period_name=period_name
+        )
+
+        if pcc_name not in train_test_dict_all_periods[period_name]:
+            print(f"Skipping {pcc_name}: not found in {period_name} train/test dict.")
+            continue
+
+        print(f"\n===== Randomized model search: {pcc_name} =====")
+        outcome_results, outcome_output_dfs = run_randomized_search_for_one_pcc_period(
+            pcc_name=pcc_name,
+            pcc_datasets=train_test_dict_all_periods[period_name][pcc_name],
+            model_dict=model_dict,
+            param_distributions_dict=param_distributions_dict,
+            k_values=k_values,
+            period_name=period_name,
+            output_excel=None,
+            scoring=scoring,
+            cv_splits=cv_splits,
+            random_state=random_state,
+            threshold=threshold,
+            grid_n_jobs=grid_n_jobs,
+            verbose=verbose,
+            n_iter=n_iter,
+            evaluate_test=evaluate_test,
+            include_soft_voting=include_soft_voting,
+            soft_voting_model_names=soft_voting_model_names
+        )
+
+        random_search_results_by_period[period_name] = outcome_results
+        random_search_output_dfs_by_period[period_name] = outcome_output_dfs
+
+    # Step 3. Combine the same output sheet across periods for this PCC.
+    combined_output_dfs = {}
+    if len(random_search_output_dfs_by_period) > 0:
+        sheet_names = list(next(iter(random_search_output_dfs_by_period.values())).keys())
+        for sheet_name in sheet_names:
+            combined_output_dfs[sheet_name] = pd.concat(
+                [output_dfs[sheet_name].copy() for output_dfs in random_search_output_dfs_by_period.values()],
+                ignore_index=True
+            )
+
+        # Step 4. Add top random-search rows across periods for easier review.
+        combined_output_dfs["top_random_rows"] = get_top_random_search_rows(
+            random_search_output_dfs_by_period=random_search_output_dfs_by_period,
+            top_n=top_n_random_rows
+        )
+
+    # Step 5. Export one workbook for this PCC across all periods when requested.
+    if output_excel is not None and len(combined_output_dfs) > 0:
+        with pd.ExcelWriter(output_excel, engine="xlsxwriter") as writer:
+            for sheet_name, df in combined_output_dfs.items():
+                df.to_excel(writer, sheet_name=sheet_name[:31], index=False)
+        print(f"Done exporting randomized-search across-period workbook: {output_excel}")
+
+    return random_search_results_by_period, random_search_output_dfs_by_period, combined_output_dfs
 
 
 
